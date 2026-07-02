@@ -340,6 +340,7 @@ async function scanDirectory(
   excludes: CompiledExcludes,
   stats: ScanStats,
   semaphore: Semaphore,
+  visited: Set<string>,
   onProgress?: (scanned: string) => void,
   onRootCreated?: (node: FolderNode) => void
 ): Promise<FolderNode> {
@@ -353,6 +354,22 @@ async function scanDirectory(
   stats.activeOps += 1
   stats.lastPath = dirPath
   stats.lastActivityAt = Date.now()
+
+  // macOS exposes the same underlying data at more than one path — e.g.
+  // /Users is a firmlink to /System/Volumes/Data/Users. Both paths resolve to
+  // the same (dev, ino), so the first one scanned "claims" it and any later
+  // path pointing at the same directory is skipped instead of double-counted.
+  try {
+    const dirStat = await withPermit(semaphore, signal, () => abortable(fs.stat(dirPath), signal))
+    const key = `${dirStat.dev}:${dirStat.ino}`
+    if (visited.has(key)) {
+      stats.activeOps -= 1
+      return node
+    }
+    visited.add(key)
+  } catch {
+    // stat failed — fall through and let the readdir below report the error
+  }
 
   let entries: Dirent<string>[]
   try {
@@ -382,12 +399,20 @@ async function scanDirectory(
       if (entry.isSymbolicLink()) return
       if (entry.isDirectory()) {
         if (onProgress) onProgress(fullPath)
-        const child = await scanDirectory(fullPath, signal, excludes, stats, semaphore, onProgress)
+        const child = await scanDirectory(fullPath, signal, excludes, stats, semaphore, visited, onProgress)
         node.children.push(child)
         node.size += child.size
         node.errorCount += child.errorCount
       } else if (entry.isFile()) {
         const stat = await withPermit(semaphore, signal, () => abortable(fs.stat(fullPath), signal))
+        // Only hardlinked files (nlink > 1) need the visited-set check — the
+        // vast majority of files have a single link, so skip the Set
+        // lookup/growth for them entirely.
+        if (stat.nlink > 1) {
+          const key = `${stat.dev}:${stat.ino}`
+          if (visited.has(key)) return
+          visited.add(key)
+        }
         node.size += stat.size
         stats.filesStated += 1
       }
@@ -477,6 +502,7 @@ ipcMain.handle(
         compileExcludes(excludes),
         stats,
         semaphore,
+        new Set<string>(),
         onProgress,
         (node) => {
           rootNode = node
