@@ -84,9 +84,9 @@ const App: React.FC = () => {
   const [excludeInput, setExcludeInput] = useState<string>('node_modules, .git')
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [expandedPath, setExpandedPath] = useState<FolderNode[]>([])
-  const [debugMode, setDebugMode] = useState<boolean>(
-    () => localStorage.getItem('hd-scanner:debug') === '1'
-  )
+  // Always starts off — debug logging is noisy and shouldn't carry over
+  // silently from a previous session.
+  const [debugMode, setDebugMode] = useState<boolean>(false)
   const [rawScan, setRawScan] = useState<boolean>(
     () => localStorage.getItem('hd-scanner:rawScan') === '1'
   )
@@ -105,11 +105,9 @@ const App: React.FC = () => {
     window.api.listDrives().then(setDrives).catch(console.error)
   }, [])
 
-  // Keep main-process logging in sync with the toggle, and persist it across
-  // restarts so a debug session survives an app reload.
+  // Keep main-process logging in sync with the toggle.
   useEffect(() => {
     debugModeRef.current = debugMode
-    localStorage.setItem('hd-scanner:debug', debugMode ? '1' : '0')
     void window.api.setDebugMode(debugMode).catch(console.error)
   }, [debugMode])
 
