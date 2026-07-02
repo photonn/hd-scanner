@@ -26,9 +26,10 @@ const api = {
     dirPath: string,
     scanId: string,
     excludes: string[],
-    maxConcurrency: number
+    maxConcurrency: number,
+    rawScan: boolean
   ): Promise<FolderNode> =>
-    ipcRenderer.invoke('fs:scanDirectory', dirPath, scanId, excludes, maxConcurrency),
+    ipcRenderer.invoke('fs:scanDirectory', dirPath, scanId, excludes, maxConcurrency, rawScan),
 
   cancelScan: (scanId: string): Promise<void> => ipcRenderer.invoke('fs:cancelScan', scanId),
 

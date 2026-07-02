@@ -340,7 +340,7 @@ async function scanDirectory(
   excludes: CompiledExcludes,
   stats: ScanStats,
   semaphore: Semaphore,
-  visited: Set<string>,
+  visited: Set<string> | null,
   onProgress?: (scanned: string) => void,
   onRootCreated?: (node: FolderNode) => void
 ): Promise<FolderNode> {
@@ -359,16 +359,20 @@ async function scanDirectory(
   // /Users is a firmlink to /System/Volumes/Data/Users. Both paths resolve to
   // the same (dev, ino), so the first one scanned "claims" it and any later
   // path pointing at the same directory is skipped instead of double-counted.
-  try {
-    const dirStat = await withPermit(semaphore, signal, () => abortable(fs.stat(dirPath), signal))
-    const key = `${dirStat.dev}:${dirStat.ino}`
-    if (visited.has(key)) {
-      stats.activeOps -= 1
-      return node
+  // `visited` is null in "raw scan" mode, where the user wants the old,
+  // undeduplicated behavior back.
+  if (visited) {
+    try {
+      const dirStat = await withPermit(semaphore, signal, () => abortable(fs.stat(dirPath), signal))
+      const key = `${dirStat.dev}:${dirStat.ino}`
+      if (visited.has(key)) {
+        stats.activeOps -= 1
+        return node
+      }
+      visited.add(key)
+    } catch {
+      // stat failed — fall through and let the readdir below report the error
     }
-    visited.add(key)
-  } catch {
-    // stat failed — fall through and let the readdir below report the error
   }
 
   let entries: Dirent<string>[]
@@ -408,7 +412,7 @@ async function scanDirectory(
         // Only hardlinked files (nlink > 1) need the visited-set check — the
         // vast majority of files have a single link, so skip the Set
         // lookup/growth for them entirely.
-        if (stat.nlink > 1) {
+        if (visited && stat.nlink > 1) {
           const key = `${stat.dev}:${stat.ino}`
           if (visited.has(key)) return
           visited.add(key)
@@ -442,7 +446,8 @@ ipcMain.handle(
     dirPath: string,
     scanId: string,
     excludes: string[] = [],
-    maxConcurrency: number = DEFAULT_MAX_CONCURRENT
+    maxConcurrency: number = DEFAULT_MAX_CONCURRENT,
+    rawScan: boolean = false
   ) => {
     const controller = new AbortController()
     const semaphore = new Semaphore(maxConcurrency)
@@ -502,7 +507,7 @@ ipcMain.handle(
         compileExcludes(excludes),
         stats,
         semaphore,
-        new Set<string>(),
+        rawScan ? null : new Set<string>(),
         onProgress,
         (node) => {
           rootNode = node
