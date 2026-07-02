@@ -340,19 +340,53 @@ async function scanDirectory(
   excludes: CompiledExcludes,
   stats: ScanStats,
   semaphore: Semaphore,
+  visited: Set<string> | null,
   onProgress?: (scanned: string) => void,
-  onRootCreated?: (node: FolderNode) => void
+  onRootCreated?: (node: FolderNode) => void,
+  // Every ancestor from the root down to (not including) this node. Sizes are
+  // added to all of them as soon as a file is stat'd, rather than only to the
+  // immediate parent once its whole subtree finishes — otherwise a snapshot
+  // taken mid-scan sees size=0 on the root for as long as its first/largest
+  // child subtree is still recursing, and the treemap has nothing to paint.
+  ancestors: FolderNode[] = [],
+  // When scanning a child directory, the parent already created this node and
+  // pushed it into its own `children` array *before* recursing (see below) —
+  // so this call mutates that same object in place instead of building a
+  // disconnected one, which is what lets the parent's live tile grow/appear
+  // while the child is still being walked, rather than only popping into
+  // existence once the whole child subtree is done.
+  presetNode?: FolderNode
 ): Promise<FolderNode> {
   if (signal.aborted) throw new ScanCancelledError()
 
   const name = dirPath.split(/[\\/]/).pop() || dirPath
-  const node: FolderNode = { name, path: dirPath, size: 0, children: [], errorCount: 0 }
+  const node: FolderNode = presetNode ?? { name, path: dirPath, size: 0, children: [], errorCount: 0 }
   if (onRootCreated) onRootCreated(node)
 
   stats.dirsEntered += 1
   stats.activeOps += 1
   stats.lastPath = dirPath
   stats.lastActivityAt = Date.now()
+
+  // macOS exposes the same underlying data at more than one path — e.g.
+  // /Users is a firmlink to /System/Volumes/Data/Users. Both paths resolve to
+  // the same (dev, ino), so the first one scanned "claims" it and any later
+  // path pointing at the same directory is skipped instead of double-counted.
+  // `visited` is null in "raw scan" mode, where the user wants the old,
+  // undeduplicated behavior back.
+  if (visited) {
+    try {
+      const dirStat = await withPermit(semaphore, signal, () => abortable(fs.stat(dirPath), signal))
+      const key = `${dirStat.dev}:${dirStat.ino}`
+      if (visited.has(key)) {
+        stats.activeOps -= 1
+        return node
+      }
+      visited.add(key)
+    } catch {
+      // stat failed — fall through and let the readdir below report the error
+    }
+  }
 
   let entries: Dirent<string>[]
   try {
@@ -363,6 +397,7 @@ async function scanDirectory(
     stats.activeOps -= 1
     if (signal.aborted) throw new ScanCancelledError()
     node.errorCount = 1
+    for (const ancestor of ancestors) ancestor.errorCount += 1
     return node
   }
   stats.activeOps -= 1
@@ -382,17 +417,45 @@ async function scanDirectory(
       if (entry.isSymbolicLink()) return
       if (entry.isDirectory()) {
         if (onProgress) onProgress(fullPath)
-        const child = await scanDirectory(fullPath, signal, excludes, stats, semaphore, onProgress)
-        node.children.push(child)
-        node.size += child.size
-        node.errorCount += child.errorCount
+        const childNode: FolderNode = {
+          name: entry.name,
+          path: fullPath,
+          size: 0,
+          children: [],
+          errorCount: 0
+        }
+        node.children.push(childNode)
+        await scanDirectory(
+          fullPath,
+          signal,
+          excludes,
+          stats,
+          semaphore,
+          visited,
+          onProgress,
+          undefined,
+          [...ancestors, node],
+          childNode
+        )
       } else if (entry.isFile()) {
         const stat = await withPermit(semaphore, signal, () => abortable(fs.stat(fullPath), signal))
-        node.size += stat.size
         stats.filesStated += 1
+        // Only hardlinked files (nlink > 1) need the visited-set check — the
+        // vast majority of files have a single link, so skip the Set
+        // lookup/growth for them entirely.
+        if (visited && stat.nlink > 1) {
+          const key = `${stat.dev}:${stat.ino}`
+          if (visited.has(key)) return
+          visited.add(key)
+        }
+        node.size += stat.size
+        for (const ancestor of ancestors) ancestor.size += stat.size
       }
     } catch {
-      if (!signal.aborted) node.errorCount += 1
+      if (!signal.aborted) {
+        node.errorCount += 1
+        for (const ancestor of ancestors) ancestor.errorCount += 1
+      }
     } finally {
       stats.activeOps -= 1
       stats.lastActivityAt = Date.now()
@@ -417,7 +480,8 @@ ipcMain.handle(
     dirPath: string,
     scanId: string,
     excludes: string[] = [],
-    maxConcurrency: number = DEFAULT_MAX_CONCURRENT
+    maxConcurrency: number = DEFAULT_MAX_CONCURRENT,
+    rawScan: boolean = false
   ) => {
     const controller = new AbortController()
     const semaphore = new Semaphore(maxConcurrency)
@@ -443,11 +507,16 @@ ipcMain.handle(
 
     let rootNode: FolderNode | null = null
     // Skip the (relatively expensive) deep clone + send when the tree hasn't
-    // grown since the last tick — common for small/fast-finishing scans.
-    let lastSnapshotSize = -1
+    // grown since the last tick — common for small/fast-finishing scans. Also
+    // watch errorCount, not just size, so a run of unreadable-but-empty
+    // directories (which add errors without adding any bytes) still updates
+    // the "N skipped" badge mid-scan instead of only at the very end.
+    let lastSnapshotKey = ''
     const snapshotTimer = setInterval(() => {
-      if (rootNode && rootNode.size !== lastSnapshotSize) {
-        lastSnapshotSize = rootNode.size
+      if (!rootNode) return
+      const key = `${rootNode.size}:${rootNode.errorCount}`
+      if (key !== lastSnapshotKey) {
+        lastSnapshotKey = key
         safeSend('fs:scanSnapshot', scanId, structuredClone(rootNode))
       }
     }, SNAPSHOT_INTERVAL_MS)
@@ -477,6 +546,7 @@ ipcMain.handle(
         compileExcludes(excludes),
         stats,
         semaphore,
+        rawScan ? null : new Set<string>(),
         onProgress,
         (node) => {
           rootNode = node

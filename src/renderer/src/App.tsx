@@ -21,7 +21,8 @@ declare global {
         path: string,
         scanId: string,
         excludes: string[],
-        maxConcurrency: number
+        maxConcurrency: number,
+        rawScan: boolean
       ) => Promise<FolderNode>
       cancelScan: (scanId: string) => Promise<void>
       setScanConcurrency: (scanId: string, maxConcurrency: number) => Promise<void>
@@ -83,8 +84,11 @@ const App: React.FC = () => {
   const [excludeInput, setExcludeInput] = useState<string>('node_modules, .git')
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [expandedPath, setExpandedPath] = useState<FolderNode[]>([])
-  const [debugMode, setDebugMode] = useState<boolean>(
-    () => localStorage.getItem('hd-scanner:debug') === '1'
+  // Always starts off — debug logging is noisy and shouldn't carry over
+  // silently from a previous session.
+  const [debugMode, setDebugMode] = useState<boolean>(false)
+  const [rawScan, setRawScan] = useState<boolean>(
+    () => localStorage.getItem('hd-scanner:rawScan') === '1'
   )
   const [heartbeat, setHeartbeat] = useState<ScanHeartbeat | null>(null)
   const [maxConcurrency, setMaxConcurrency] = useState<number>(loadStoredConcurrency)
@@ -101,16 +105,22 @@ const App: React.FC = () => {
     window.api.listDrives().then(setDrives).catch(console.error)
   }, [])
 
-  // Keep main-process logging in sync with the toggle, and persist it across
-  // restarts so a debug session survives an app reload.
+  // Keep main-process logging in sync with the toggle.
   useEffect(() => {
     debugModeRef.current = debugMode
-    localStorage.setItem('hd-scanner:debug', debugMode ? '1' : '0')
     void window.api.setDebugMode(debugMode).catch(console.error)
   }, [debugMode])
 
   const handleToggleDebug = useCallback(() => {
     setDebugMode((prev) => !prev)
+  }, [])
+
+  useEffect(() => {
+    localStorage.setItem('hd-scanner:rawScan', rawScan ? '1' : '0')
+  }, [rawScan])
+
+  const handleToggleRawScan = useCallback(() => {
+    setRawScan((prev) => !prev)
   }, [])
 
   // Persist the chosen worker cap and, if a scan is currently running, push
@@ -187,7 +197,8 @@ const App: React.FC = () => {
           dirPath,
           scanId,
           parseExcludes(excludeInput),
-          maxConcurrency
+          maxConcurrency,
+          rawScan
         )
         setRootData(result)
         setState('done')
@@ -207,7 +218,7 @@ const App: React.FC = () => {
         setHeartbeat(null)
       }
     },
-    [excludeInput, maxConcurrency]
+    [excludeInput, maxConcurrency, rawScan]
   )
 
   const handleCancelScan = useCallback(() => {
@@ -302,6 +313,13 @@ const App: React.FC = () => {
             title="Log scan progress and per-second stats to the console, and show a live stats panel"
           >
             🐛 Debug {debugMode ? 'on' : 'off'}
+          </button>
+          <button
+            className={`btn btn-secondary${rawScan ? ' btn-debug-active' : ''}`}
+            onClick={handleToggleRawScan}
+            title="On macOS, some paths (e.g. /Users) point at the same data as another path (e.g. /System/Volumes/Data/Users) via firmlinks, and hardlinked files are similarly shared by more than one path. By default the scanner detects this and counts each one once. Turn Raw scan on to disable that check and scan like before — following every path independently, even if it means the same data is counted (and shown) more than once."
+          >
+            🧬 Raw scan {rawScan ? 'on' : 'off'}
           </button>
           <button className="btn btn-primary" onClick={handlePickFolder}>
             📂 Choose Folder…
