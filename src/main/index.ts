@@ -439,6 +439,7 @@ async function scanDirectory(
         )
       } else if (entry.isFile()) {
         const stat = await withPermit(semaphore, signal, () => abortable(fs.stat(fullPath), signal))
+        stats.filesStated += 1
         // Only hardlinked files (nlink > 1) need the visited-set check — the
         // vast majority of files have a single link, so skip the Set
         // lookup/growth for them entirely.
@@ -449,7 +450,6 @@ async function scanDirectory(
         }
         node.size += stat.size
         for (const ancestor of ancestors) ancestor.size += stat.size
-        stats.filesStated += 1
       }
     } catch {
       if (!signal.aborted) {
