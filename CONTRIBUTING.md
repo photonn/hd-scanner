@@ -19,7 +19,7 @@ See the [Architecture](README.md#architecture) section of the README for an over
 
 - Keep changes focused — prefer several small, reviewable pull requests over one large one.
 - Match the existing code style (TypeScript, functional React components, no added lint config — there isn't one configured yet).
-- If you touch `FolderNode` or any other type shared across `main`, `preload`, and the renderer, update all the places it's duplicated (there is no shared types package yet).
+- If you touch `FolderNode`, `ScanHeartbeat`, or another type shared across `main`, `preload`, and the renderer, update `src/shared/types.ts` and verify all consumers.
 - If you add a new main-process capability, wire it through `src/preload/index.ts` before using it from the renderer.
 
 ## Tests

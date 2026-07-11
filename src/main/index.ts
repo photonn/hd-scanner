@@ -9,12 +9,165 @@ if (!process.env.UV_THREADPOOL_SIZE) {
 }
 
 import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
-import { join } from 'path'
+import { join, relative, resolve, sep, isAbsolute, basename } from 'path'
+import { pathToFileURL } from 'url'
 import { promises as fs } from 'fs'
 import { statSync, readdirSync, type Dirent } from 'fs'
+import type { FolderNode } from '../shared/types'
+
+const MAX_PATH_LENGTH = 32_768
+const MAX_EXCLUDE_PATTERNS = 100
+const MAX_EXCLUDE_PATTERN_LENGTH = 256
+const MAX_EXCLUDE_TOTAL_LENGTH = 8_192
+const MAX_SCAN_DEPTH = 1_024
+const MAX_EXPORT_NODES = 1_000_000
+const SCAN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+let mainWindow: BrowserWindow | null = null
+const authorizedRootsBySender = new Map<number, Set<string>>()
+
+function assertTrustedSender(event: Electron.IpcMainInvokeEvent): number {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('Unauthorized IPC sender')
+  }
+  return event.sender.id
+}
+
+function requireString(value: unknown, name: string, maxLength = MAX_PATH_LENGTH): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength) {
+    throw new Error(`Invalid ${name}`)
+  }
+  return value
+}
+
+function requireScanId(value: unknown): string {
+  const scanId = requireString(value, 'scan id', 64)
+  if (!SCAN_ID_PATTERN.test(scanId)) throw new Error('Invalid scan id')
+  return scanId
+}
+
+function requireBoolean(value: unknown, name: string): boolean {
+  if (typeof value !== 'boolean') throw new Error(`Invalid ${name}`)
+  return value
+}
+
+function requireConcurrency(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || !Number.isFinite(value)) {
+    throw new Error('Invalid concurrency')
+  }
+  if (value < MIN_CONCURRENT || value > MAX_CONCURRENT) {
+    throw new Error('Concurrency is out of range')
+  }
+  return value
+}
+
+function requireExcludes(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > MAX_EXCLUDE_PATTERNS) {
+    throw new Error('Invalid exclude patterns')
+  }
+
+  let totalLength = 0
+  for (const pattern of value) {
+    if (typeof pattern !== 'string' || pattern.length > MAX_EXCLUDE_PATTERN_LENGTH) {
+      throw new Error('Invalid exclude pattern')
+    }
+    totalLength += pattern.length
+    if (totalLength > MAX_EXCLUDE_TOTAL_LENGTH) throw new Error('Exclude patterns are too large')
+  }
+  return value
+}
+
+function normalizePathForComparison(pathValue: string): string {
+  const normalized = resolve(pathValue)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function isPathWithin(rootPath: string, candidatePath: string): boolean {
+  const relativePath = relative(
+    normalizePathForComparison(rootPath),
+    normalizePathForComparison(candidatePath)
+  )
+  return (
+    relativePath === '' ||
+    (relativePath !== '..' &&
+      !relativePath.startsWith(`..${sep}`) &&
+      !isAbsolute(relativePath))
+  )
+}
+
+async function canonicalizeDirectoryRoot(pathValue: string): Promise<string> {
+  try {
+    const rootStat = await fs.lstat(pathValue)
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new Error('invalid directory')
+    }
+    const canonicalPath = await fs.realpath(pathValue)
+    const canonicalStat = await fs.lstat(canonicalPath)
+    if (!canonicalStat.isDirectory() || canonicalStat.isSymbolicLink()) {
+      throw new Error('invalid directory')
+    }
+    return canonicalPath
+  } catch {
+    throw new Error('Directory is not available')
+  }
+}
+
+async function authorizeDirectoryRoot(senderId: number, pathValue: string): Promise<string> {
+  const canonicalPath = await canonicalizeDirectoryRoot(pathValue)
+  let roots = authorizedRootsBySender.get(senderId)
+  if (!roots) {
+    roots = new Set<string>()
+    authorizedRootsBySender.set(senderId, roots)
+  }
+  roots.add(canonicalPath)
+  while (roots.size > 16) {
+    const oldest = roots.values().next().value
+    if (oldest === undefined) break
+    roots.delete(oldest)
+  }
+  return canonicalPath
+}
+
+async function requireAuthorizedScanRoot(senderId: number, pathValue: string): Promise<string> {
+  const canonicalPath = await canonicalizeDirectoryRoot(pathValue)
+  const roots = authorizedRootsBySender.get(senderId)
+  if (!roots || ![...roots].some((root) => normalizePathForComparison(root) === normalizePathForComparison(canonicalPath))) {
+    throw new Error('Directory was not selected in this window')
+  }
+  return canonicalPath
+}
+
+function getConfiguredRendererUrl(): URL | null {
+  const rawUrl = process.env['ELECTRON_RENDERER_URL']
+  if (!rawUrl || app.isPackaged) return null
+
+  let url: URL
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new Error('Invalid renderer URL')
+  }
+
+  const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+  if (!['http:', 'https:'].includes(url.protocol) || !loopbackHosts.has(url.hostname)) {
+    throw new Error('Renderer URL must use a loopback host')
+  }
+  return url
+}
+
+function isAllowedRendererNavigation(urlValue: string, developmentUrl: URL | null): boolean {
+  try {
+    const url = new URL(urlValue)
+    if (developmentUrl) return url.origin === developmentUrl.origin
+    return url.href === pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  } catch {
+    return false
+  }
+}
 
 function createWindow(): void {
-  const mainWindow = new BrowserWindow({
+  const developmentUrl = getConfiguredRendererUrl()
+  const createdWindow = new BrowserWindow({
     width: 1200,
     height: 800,
     minWidth: 800,
@@ -25,18 +178,21 @@ function createWindow(): void {
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
-      contextIsolation: true
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true
     }
   })
+  mainWindow = createdWindow
 
-  mainWindow.on('ready-to-show', () => {
-    mainWindow.show()
+  createdWindow.on('ready-to-show', () => {
+    createdWindow.show()
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
+  createdWindow.webContents.setWindowOpenHandler((details) => {
     try {
       const { protocol } = new URL(details.url)
-      if (protocol === 'https:' || protocol === 'http:') {
+      if (protocol === 'https:') {
         void shell.openExternal(details.url).catch(console.error)
       }
     } catch {
@@ -45,10 +201,24 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
-  if (process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  createdWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedRendererNavigation(url, developmentUrl)) event.preventDefault()
+  })
+
+  const senderId = createdWindow.webContents.id
+  createdWindow.on('closed', () => {
+    const active = activeScanBySender.get(senderId)
+    active?.controller.abort()
+    activeScanBySender.delete(senderId)
+    completedScans.delete(senderId)
+    authorizedRootsBySender.delete(senderId)
+    if (mainWindow === createdWindow) mainWindow = null
+  })
+
+  if (developmentUrl) {
+    createdWindow.loadURL(developmentUrl.toString())
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    createdWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
 }
 
@@ -67,40 +237,46 @@ app.on('window-all-closed', () => {
 })
 
 // ── IPC: open folder/disk picker dialog ──────────────────────────────────────
-ipcMain.handle('dialog:openFolder', async () => {
+ipcMain.handle('dialog:openFolder', async (event) => {
+  const senderId = assertTrustedSender(event)
   const result = await dialog.showOpenDialog({
     properties: ['openDirectory'],
     title: 'Select a folder or disk to scan'
   })
   if (result.canceled || result.filePaths.length === 0) return null
-  return result.filePaths[0]
+  try {
+    return await authorizeDirectoryRoot(senderId, result.filePaths[0])
+  } catch {
+    return null
+  }
 })
 
 // ── IPC: list drives (Windows) or mount points (Linux/Mac) ───────────────────
-ipcMain.handle('fs:listDrives', async () => {
+ipcMain.handle('fs:listDrives', async (event) => {
+  const senderId = assertTrustedSender(event)
+  let candidates: string[]
   if (process.platform === 'win32') {
-    const drives: string[] = []
+    candidates = []
     for (let i = 65; i <= 90; i++) {
       const drive = `${String.fromCharCode(i)}:\\`
       try {
         statSync(drive)
-        drives.push(drive)
+        candidates.push(drive)
       } catch {
         // drive not present
       }
     }
-    return drives
   } else if (process.platform === 'darwin') {
     try {
       const entries = readdirSync('/Volumes')
-      return entries.map((e) => `/Volumes/${e}`)
+      candidates = entries.map((e) => join('/Volumes', e))
     } catch {
-      return ['/']
+      candidates = ['/']
     }
   } else {
     // Linux: return common mount points that exist
-    const candidates = ['/', '/home', '/media', '/mnt', '/tmp']
-    return candidates.filter((p) => {
+    candidates = ['/', '/home', '/media', '/mnt', '/tmp']
+    candidates = candidates.filter((p) => {
       try {
         statSync(p)
         return true
@@ -109,17 +285,19 @@ ipcMain.handle('fs:listDrives', async () => {
       }
     })
   }
+
+  const drives: string[] = []
+  for (const candidate of candidates) {
+    try {
+      drives.push(await authorizeDirectoryRoot(senderId, candidate))
+    } catch {
+      // Ignore mount points that disappear or cannot be read.
+    }
+  }
+  return drives
 })
 
 // ── Types shared with renderer ───────────────────────────────────────────────
-export interface FolderNode {
-  name: string
-  path: string
-  size: number
-  children: FolderNode[]
-  errorCount: number
-}
-
 // ── Exclude pattern matching ─────────────────────────────────────────────────
 // Supports plain names ("node_modules") and simple "*" wildcards ("*.cache").
 // Patterns are compiled once per scan (see compileExcludes) rather than per entry,
@@ -156,8 +334,68 @@ function isExcluded(name: string, compiled: CompiledExcludes): boolean {
 interface ActiveScan {
   controller: AbortController
   semaphore: Semaphore
+  senderId: number
+  scanId: string
+  rootPath: string
+  finished: Promise<void>
+  finish: () => void
+}
+interface CompletedScan {
+  scanId: string
+  rootPath: string
+  rootNode: FolderNode
+  nodePaths: Set<string>
+}
+interface AuthorizedItem {
+  path: string
+  dev: number
+  ino: number
 }
 const activeScans = new Map<string, ActiveScan>()
+const activeScanBySender = new Map<number, ActiveScan>()
+const completedScans = new Map<number, CompletedScan>()
+
+function requireCompletedScan(senderId: number, scanIdValue: unknown): CompletedScan {
+  const scanId = requireScanId(scanIdValue)
+  const scan = completedScans.get(senderId)
+  if (!scan || scan.scanId !== scanId) throw new Error('Scan is not available')
+  return scan
+}
+
+function collectNodePaths(rootNode: FolderNode): Set<string> {
+  const paths = new Set<string>()
+  const pending = [rootNode]
+  while (pending.length > 0) {
+    const node = pending.pop()
+    if (!node) continue
+    paths.add(normalizePathForComparison(node.path))
+    if (paths.size > MAX_EXPORT_NODES) throw new Error('Scan result is too large')
+    for (const child of node.children) pending.push(child)
+  }
+  return paths
+}
+
+async function authorizeItemPath(scan: CompletedScan, pathValue: unknown): Promise<AuthorizedItem> {
+  const requestedPath = resolve(requireString(pathValue, 'item path'))
+  if (!isPathWithin(scan.rootPath, requestedPath)) throw new Error('Item is outside the scan root')
+
+  const requestedStat = await fs.lstat(requestedPath)
+  if (requestedStat.isSymbolicLink()) throw new Error('Symbolic links are not supported')
+  const canonicalPath = await fs.realpath(requestedPath)
+  if (!isPathWithin(scan.rootPath, canonicalPath)) throw new Error('Item is outside the scan root')
+  const canonicalStat = await fs.lstat(canonicalPath)
+  if (canonicalStat.isSymbolicLink()) throw new Error('Symbolic links are not supported')
+  if (
+    requestedStat.dev !== canonicalStat.dev ||
+    requestedStat.ino !== canonicalStat.ino
+  ) {
+    throw new Error('The item changed')
+  }
+  if (!scan.nodePaths.has(normalizePathForComparison(canonicalPath))) {
+    throw new Error('Item is not part of the scan')
+  }
+  return { path: canonicalPath, dev: canonicalStat.dev, ino: canonicalStat.ino }
+}
 
 // ── Debug mode ────────────────────────────────────────────────────────────────
 // Toggled from the renderer so the user can watch what a scan is doing in the
@@ -336,6 +574,7 @@ const DEFAULT_MAX_CONCURRENT = 10
 
 async function scanDirectory(
   dirPath: string,
+  rootPath: string,
   signal: AbortSignal,
   excludes: CompiledExcludes,
   stats: ScanStats,
@@ -355,11 +594,12 @@ async function scanDirectory(
   // disconnected one, which is what lets the parent's live tile grow/appear
   // while the child is still being walked, rather than only popping into
   // existence once the whole child subtree is done.
-  presetNode?: FolderNode
+  presetNode?: FolderNode,
+  depth = 0
 ): Promise<FolderNode> {
   if (signal.aborted) throw new ScanCancelledError()
 
-  const name = dirPath.split(/[\\/]/).pop() || dirPath
+  const name = basename(dirPath) || dirPath
   const node: FolderNode = presetNode ?? { name, path: dirPath, size: 0, children: [], errorCount: 0 }
   if (onRootCreated) onRootCreated(node)
 
@@ -368,6 +608,22 @@ async function scanDirectory(
   stats.lastPath = dirPath
   stats.lastActivityAt = Date.now()
 
+  let dirStat: Awaited<ReturnType<typeof fs.lstat>>
+  try {
+    dirStat = await withPermit(semaphore, signal, () => abortable(fs.lstat(dirPath), signal))
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error('not a directory')
+    const canonicalPath = await withPermit(semaphore, signal, () =>
+      abortable(fs.realpath(dirPath), signal)
+    )
+    if (!isPathWithin(rootPath, canonicalPath)) throw new Error('outside root')
+  } catch {
+    stats.activeOps -= 1
+    if (signal.aborted) throw new ScanCancelledError()
+    node.errorCount = 1
+    for (const ancestor of ancestors) ancestor.errorCount += 1
+    return node
+  }
+
   // macOS exposes the same underlying data at more than one path — e.g.
   // /Users is a firmlink to /System/Volumes/Data/Users. Both paths resolve to
   // the same (dev, ino), so the first one scanned "claims" it and any later
@@ -375,17 +631,12 @@ async function scanDirectory(
   // `visited` is null in "raw scan" mode, where the user wants the old,
   // undeduplicated behavior back.
   if (visited) {
-    try {
-      const dirStat = await withPermit(semaphore, signal, () => abortable(fs.stat(dirPath), signal))
-      const key = `${dirStat.dev}:${dirStat.ino}`
-      if (visited.has(key)) {
-        stats.activeOps -= 1
-        return node
-      }
-      visited.add(key)
-    } catch {
-      // stat failed — fall through and let the readdir below report the error
+    const key = `${dirStat.dev}:${dirStat.ino}`
+    if (visited.has(key)) {
+      stats.activeOps -= 1
+      return node
     }
+    visited.add(key)
   }
 
   let entries: Dirent<string>[]
@@ -414,19 +665,33 @@ async function scanDirectory(
     stats.lastPath = fullPath
     stats.lastActivityAt = Date.now()
     try {
-      if (entry.isSymbolicLink()) return
-      if (entry.isDirectory()) {
-        if (onProgress) onProgress(fullPath)
+      const entryStat = await withPermit(semaphore, signal, () =>
+        abortable(fs.lstat(fullPath), signal)
+      )
+      if (entryStat.isSymbolicLink()) return
+      const canonicalEntryPath = await withPermit(semaphore, signal, () =>
+        abortable(fs.realpath(fullPath), signal)
+      )
+      if (!isPathWithin(rootPath, canonicalEntryPath)) return
+
+      if (entryStat.isDirectory()) {
+        if (depth >= MAX_SCAN_DEPTH) {
+          node.errorCount += 1
+          for (const ancestor of ancestors) ancestor.errorCount += 1
+          return
+        }
+        if (onProgress) onProgress(canonicalEntryPath)
         const childNode: FolderNode = {
           name: entry.name,
-          path: fullPath,
+          path: canonicalEntryPath,
           size: 0,
           children: [],
           errorCount: 0
         }
         node.children.push(childNode)
         await scanDirectory(
-          fullPath,
+          canonicalEntryPath,
+          rootPath,
           signal,
           excludes,
           stats,
@@ -435,10 +700,11 @@ async function scanDirectory(
           onProgress,
           undefined,
           [...ancestors, node],
-          childNode
+          childNode,
+          depth + 1
         )
-      } else if (entry.isFile()) {
-        const stat = await withPermit(semaphore, signal, () => abortable(fs.stat(fullPath), signal))
+      } else if (entryStat.isFile()) {
+        const stat = entryStat
         stats.filesStated += 1
         // Only hardlinked files (nlink > 1) need the visited-set check — the
         // vast majority of files have a single link, so skip the Set
@@ -477,15 +743,47 @@ ipcMain.handle(
   'fs:scanDirectory',
   async (
     event,
-    dirPath: string,
-    scanId: string,
-    excludes: string[] = [],
-    maxConcurrency: number = DEFAULT_MAX_CONCURRENT,
-    rawScan: boolean = false
+    dirPathValue: unknown,
+    scanIdValue: unknown,
+    excludesValue: unknown = [],
+    maxConcurrencyValue: unknown = DEFAULT_MAX_CONCURRENT,
+    rawScanValue: unknown = false
   ) => {
+    const senderId = assertTrustedSender(event)
+    const dirPath = await requireAuthorizedScanRoot(
+      senderId,
+      requireString(dirPathValue, 'directory path')
+    )
+    const scanId = requireScanId(scanIdValue)
+    const excludes = requireExcludes(excludesValue)
+    const maxConcurrency = requireConcurrency(maxConcurrencyValue)
+    const rawScan = requireBoolean(rawScanValue, 'raw scan')
+    if (activeScans.has(scanId)) throw new Error('Scan is already active')
+
+    const previous = activeScanBySender.get(senderId)
+    if (previous) {
+      previous.controller.abort()
+      await previous.finished
+    }
+
     const controller = new AbortController()
     const semaphore = new Semaphore(maxConcurrency)
-    activeScans.set(scanId, { controller, semaphore })
+    let finishScan!: () => void
+    const finished = new Promise<void>((resolve) => {
+      finishScan = resolve
+    })
+    const session: ActiveScan = {
+      controller,
+      semaphore,
+      senderId,
+      scanId,
+      rootPath: dirPath,
+      finished,
+      finish: finishScan
+    }
+    activeScans.set(scanId, session)
+    activeScanBySender.set(senderId, session)
+    completedScans.delete(senderId)
 
     const safeSend = (channel: string, ...args: unknown[]): void => {
       if (!event.sender.isDestroyed()) event.sender.send(channel, ...args)
@@ -542,6 +840,7 @@ ipcMain.handle(
     try {
       const result = await scanDirectory(
         dirPath,
+        dirPath,
         controller.signal,
         compileExcludes(excludes),
         stats,
@@ -552,6 +851,15 @@ ipcMain.handle(
           rootNode = node
         }
       )
+      if (activeScanBySender.get(senderId) !== session) {
+        throw new ScanCancelledError()
+      }
+      completedScans.set(senderId, {
+        scanId,
+        rootPath: dirPath,
+        rootNode: result,
+        nodePaths: collectNodePaths(result)
+      })
       debugLog(
         scanId,
         `scan finished in ${Date.now() - startedAt}ms — dirs=${stats.dirsEntered} files=${stats.filesStated}`
@@ -563,68 +871,126 @@ ipcMain.handle(
     } finally {
       clearInterval(snapshotTimer)
       clearInterval(heartbeatTimer)
-      activeScans.delete(scanId)
+      if (activeScans.get(scanId) === session) activeScans.delete(scanId)
+      if (activeScanBySender.get(senderId) === session) activeScanBySender.delete(senderId)
+      session.finish()
     }
   }
 )
 
-ipcMain.handle('fs:setScanConcurrency', (_event, scanId: string, maxConcurrency: number) => {
-  activeScans.get(scanId)?.semaphore.setCapacity(maxConcurrency)
-})
+ipcMain.handle(
+  'fs:setScanConcurrency',
+  (event, scanIdValue: unknown, maxConcurrencyValue: unknown) => {
+    const senderId = assertTrustedSender(event)
+    const scanId = requireScanId(scanIdValue)
+    const maxConcurrency = requireConcurrency(maxConcurrencyValue)
+    const scan = activeScans.get(scanId)
+    if (!scan || scan.senderId !== senderId) throw new Error('Scan is not active')
+    scan.semaphore.setCapacity(maxConcurrency)
+  }
+)
 
-ipcMain.handle('fs:cancelScan', (_event, scanId: string) => {
+ipcMain.handle('fs:cancelScan', (event, scanIdValue: unknown) => {
+  const senderId = assertTrustedSender(event)
+  const scanId = requireScanId(scanIdValue)
+  const scan = activeScans.get(scanId)
+  if (!scan || scan.senderId !== senderId) return
   debugLog(scanId, 'cancel requested')
-  activeScans.get(scanId)?.controller.abort()
+  scan.controller.abort()
 })
 
-ipcMain.handle('fs:setDebugMode', (_event, enabled: boolean) => {
-  debugEnabled = enabled
+ipcMain.handle('fs:setDebugMode', (event, enabledValue: unknown) => {
+  assertTrustedSender(event)
+  const enabled = requireBoolean(enabledValue, 'debug mode')
+  debugEnabled = !app.isPackaged && enabled
   console.log(`[scan] debug mode ${enabled ? 'enabled' : 'disabled'}`)
 })
 
 // ── IPC: reveal a file/folder in the OS file manager ─────────────────────────
-ipcMain.handle('fs:revealInFolder', (_event, itemPath: string) => {
-  shell.showItemInFolder(itemPath)
-})
+ipcMain.handle(
+  'fs:revealInFolder',
+  async (event, scanIdValue: unknown, itemPathValue: unknown) => {
+    const senderId = assertTrustedSender(event)
+    const scan = requireCompletedScan(senderId, scanIdValue)
+    const item = await authorizeItemPath(scan, itemPathValue)
+    shell.showItemInFolder(item.path)
+  }
+)
 
 // ── IPC: move a file/folder to the OS trash, with confirmation ───────────────
-ipcMain.handle('fs:trashItem', async (event, itemPath: string, itemName: string) => {
-  const window = BrowserWindow.fromWebContents(event.sender)
-  const options: Electron.MessageBoxOptions = {
-    type: 'warning',
-    buttons: ['Cancel', 'Move to Trash'],
-    defaultId: 0,
-    cancelId: 0,
-    title: 'Confirm Delete',
-    message: `Move "${itemName}" to the trash?`,
-    detail: itemPath
+ipcMain.handle(
+  'fs:trashItem',
+  async (event, scanIdValue: unknown, itemPathValue: unknown) => {
+    const senderId = assertTrustedSender(event)
+    const scan = requireCompletedScan(senderId, scanIdValue)
+    const item = await authorizeItemPath(scan, itemPathValue)
+    if (normalizePathForComparison(item.path) === normalizePathForComparison(scan.rootPath)) {
+      throw new Error('The scan root cannot be moved to the trash')
+    }
+
+    const window = BrowserWindow.fromWebContents(event.sender)
+    const options: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: ['Cancel', 'Move to Trash'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Confirm Delete',
+      message: `Move "${basename(item.path)}" to the trash?`,
+      detail: item.path
+    }
+    const result = window
+      ? await dialog.showMessageBox(window, options)
+      : await dialog.showMessageBox(options)
+    if (result.response !== 1) return { deleted: false }
+
+    const current = await authorizeItemPath(scan, item.path)
+    if (
+      normalizePathForComparison(current.path) !== normalizePathForComparison(item.path) ||
+      current.dev !== item.dev ||
+      current.ino !== item.ino
+    ) {
+      throw new Error('The item changed before deletion')
+    }
+    await shell.trashItem(current.path)
+    return { deleted: true }
   }
-  const result = window
-    ? await dialog.showMessageBox(window, options)
-    : await dialog.showMessageBox(options)
-  if (result.response !== 1) return { deleted: false }
-  await shell.trashItem(itemPath)
-  return { deleted: true }
-})
+)
 
 // ── IPC: export scan report as JSON or CSV ───────────────────────────────────
 function flattenToCsv(node: FolderNode, rows: string[]): void {
-  const escape = (s: string): string => `"${s.replace(/"/g, '""')}"`
-  rows.push([escape(node.path), escape(node.name), String(node.size)].join(','))
-  for (const child of node.children) flattenToCsv(child, rows)
+  const escape = (value: string): string => {
+    const safeValue = /^[\t\r\n =+\-@]/.test(value) ? `'${value}` : value
+    return `"${safeValue.replace(/"/g, '""')}"`
+  }
+  const pending = [node]
+  let count = 0
+  while (pending.length > 0) {
+    const current = pending.pop()
+    if (!current) continue
+    count += 1
+    if (count > MAX_EXPORT_NODES) throw new Error('Scan result is too large')
+    rows.push([escape(current.path), escape(current.name), String(current.size)].join(','))
+    for (let i = current.children.length - 1; i >= 0; i -= 1) {
+      pending.push(current.children[i])
+    }
+  }
 }
 
 ipcMain.handle(
   'fs:exportReport',
-  async (event, root: FolderNode, format: unknown) => {
+  async (event, scanIdValue: unknown, formatValue: unknown) => {
+    const senderId = assertTrustedSender(event)
+    const scan = requireCompletedScan(senderId, scanIdValue)
+    const format = requireString(formatValue, 'export format', 4)
     if (format !== 'json' && format !== 'csv') {
-      throw new Error(`Invalid export format: ${String(format)}`)
+      throw new Error('Invalid export format')
     }
 
     const window = BrowserWindow.fromWebContents(event.sender)
     const options: Electron.SaveDialogOptions = {
       title: 'Export Scan Report',
       defaultPath: `hd-scanner-report.${format}`,
+      properties: ['showOverwriteConfirmation'],
       filters:
         format === 'json'
           ? [{ name: 'JSON', extensions: ['json'] }]
@@ -636,10 +1002,10 @@ ipcMain.handle(
     if (result.canceled || !result.filePath) return { saved: false }
 
     if (format === 'json') {
-      await fs.writeFile(result.filePath, JSON.stringify(root, null, 2), 'utf-8')
+      await fs.writeFile(result.filePath, JSON.stringify(scan.rootNode, null, 2), 'utf-8')
     } else {
       const rows = ['path,name,size']
-      flattenToCsv(root, rows)
+      flattenToCsv(scan.rootNode, rows)
       await fs.writeFile(result.filePath, rows.join('\n'), 'utf-8')
     }
     return { saved: true, filePath: result.filePath }
