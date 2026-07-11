@@ -37,6 +37,8 @@ This is a standard **electron-vite** three-process layout — main, preload, ren
 
 - **`src/preload/index.ts`** — the *only* bridge between main and renderer, via `contextBridge.exposeInMainWorld('api', ...)`. Every method here is a thin wrapper around `ipcRenderer.invoke`/`.on`. If you add a new main-process capability, it must be wired through here before the renderer can call it — renderer code accesses it as `window.api.*`, declared via a global `Window.api` type augmentation in `App.tsx`.
 
+- **`src/shared/types.ts`** — shared `FolderNode` and scan heartbeat contracts imported by main, preload, and renderer.
+
 - **`src/renderer/src/treemap.ts`** — pure, dependency-free squarified treemap layout algorithm (Bruls et al. 2000). Takes `{ value }[]` + a bounding box and returns rects in original item order. No DOM/React/Electron knowledge — this is why it's unit-testable in isolation (`src/tests/treemap.test.ts`, Node environment via `vitest.config.ts`).
 
 - **`src/renderer/src/components/Treemap.tsx`** — canvas-based renderer that consumes `treemap.ts`. Important nuance: it doesn't just lay out the root's direct children — `buildRects()` *recursively* re-invokes `squarifiedTreemap()` for any folder tile whose pixel area is large enough (`MIN_CHILD_AREA`), producing nested rects in one flat array (painted deepest-first). Hit-testing (`getNodeAt`) and the right-click context menu both search this same flat rect list back-to-front to find the topmost (deepest) tile under the cursor.
@@ -53,4 +55,4 @@ This is a standard **electron-vite** three-process layout — main, preload, ren
 
 ### Shared types
 
-`FolderNode` (`{ name, path, size, children, errorCount }`) is defined independently in `main/index.ts`, `preload/index.ts`, and `components/Treemap.tsx` — there's no shared types package. When changing this shape, update all three.
+`FolderNode` (`{ name, path, size, children, errorCount }`) and `ScanHeartbeat` are defined in `src/shared/types.ts` and imported by all three processes. When changing either shape, update the shared type and its consumers.

@@ -1,21 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-
-export type FolderNode = {
-  name: string
-  path: string
-  size: number
-  children: FolderNode[]
-  errorCount: number
-}
-
-export type ScanHeartbeat = {
-  elapsedMs: number
-  idleMs: number
-  dirsEntered: number
-  filesStated: number
-  activeOps: number
-  lastPath: string
-}
+import type { FolderNode, ScanHeartbeat } from '../shared/types'
 
 const api = {
   openFolder: (): Promise<string | null> => ipcRenderer.invoke('dialog:openFolder'),
@@ -39,17 +23,17 @@ const api = {
   setDebugMode: (enabled: boolean): Promise<void> =>
     ipcRenderer.invoke('fs:setDebugMode', enabled),
 
-  revealInFolder: (itemPath: string): Promise<void> =>
-    ipcRenderer.invoke('fs:revealInFolder', itemPath),
+  revealInFolder: (scanId: string, itemPath: string): Promise<void> =>
+    ipcRenderer.invoke('fs:revealInFolder', scanId, itemPath),
 
-  trashItem: (itemPath: string, itemName: string): Promise<{ deleted: boolean }> =>
-    ipcRenderer.invoke('fs:trashItem', itemPath, itemName),
+  trashItem: (scanId: string, itemPath: string): Promise<{ deleted: boolean }> =>
+    ipcRenderer.invoke('fs:trashItem', scanId, itemPath),
 
   exportReport: (
-    root: FolderNode,
+    scanId: string,
     format: 'json' | 'csv'
   ): Promise<{ saved: boolean; filePath?: string }> =>
-    ipcRenderer.invoke('fs:exportReport', root, format),
+    ipcRenderer.invoke('fs:exportReport', scanId, format),
 
   onScanProgress: (callback: (scanId: string, path: string) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, scanId: string, path: string): void =>

@@ -1,13 +1,8 @@
 import React, { useRef, useEffect, useCallback } from 'react'
 import { squarifiedTreemap } from '../treemap'
+import type { FolderNode } from '../../../shared/types'
 
-export interface FolderNode {
-  name: string
-  path: string
-  size: number
-  children: FolderNode[]
-  errorCount: number
-}
+export type { FolderNode } from '../../../shared/types'
 
 interface Props {
   root: FolderNode

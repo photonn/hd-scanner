@@ -66,6 +66,7 @@ HD Scanner follows the standard Electron three-process model. The main process o
 src/
   main/index.ts          – Electron main process: window, IPC, recursive folder scanning
   preload/index.ts       – Context-bridge API exposed to the renderer (window.api.*)
+  shared/types.ts        – Shared contracts used by all Electron processes
   renderer/src/
     treemap.ts           – Pure squarified treemap layout algorithm
     App.tsx              – Top-level React component (states: idle → scanning → done)

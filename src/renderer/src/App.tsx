@@ -1,16 +1,8 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react'
-import TreemapComponent, { FolderNode } from './components/Treemap'
+import TreemapComponent from './components/Treemap'
+import type { FolderNode, ScanHeartbeat } from '../../shared/types'
 
 type AppState = 'idle' | 'scanning' | 'done'
-
-type ScanHeartbeat = {
-  elapsedMs: number
-  idleMs: number
-  dirsEntered: number
-  filesStated: number
-  activeOps: number
-  lastPath: string
-}
 
 declare global {
   interface Window {
@@ -27,10 +19,10 @@ declare global {
       cancelScan: (scanId: string) => Promise<void>
       setScanConcurrency: (scanId: string, maxConcurrency: number) => Promise<void>
       setDebugMode: (enabled: boolean) => Promise<void>
-      revealInFolder: (itemPath: string) => Promise<void>
-      trashItem: (itemPath: string, itemName: string) => Promise<{ deleted: boolean }>
+      revealInFolder: (scanId: string, itemPath: string) => Promise<void>
+      trashItem: (scanId: string, itemPath: string) => Promise<{ deleted: boolean }>
       exportReport: (
-        root: FolderNode,
+        scanId: string,
         format: 'json' | 'csv'
       ) => Promise<{ saved: boolean; filePath?: string }>
       onScanProgress: (cb: (scanId: string, path: string) => void) => () => void
@@ -64,7 +56,7 @@ function loadStoredConcurrency(): number {
   // Clamp into range rather than discarding — a value stored under an older,
   // wider MIN/MAX (e.g. 1-4 from before the floor was raised to 5) should
   // land at the new floor, not silently jump up to DEFAULT_CONCURRENCY.
-  if (!Number.isFinite(stored)) return DEFAULT_CONCURRENCY
+  if (!Number.isInteger(stored)) return DEFAULT_CONCURRENCY
   return Math.min(MAX_CONCURRENCY, Math.max(MIN_CONCURRENCY, stored))
 }
 
@@ -94,6 +86,7 @@ const App: React.FC = () => {
   const [maxConcurrency, setMaxConcurrency] = useState<number>(loadStoredConcurrency)
 
   const scanIdRef = useRef<string | null>(null)
+  const completedScanIdRef = useRef<string | null>(null)
   // Heartbeat events fire once a second for the life of every scan, so they
   // read this ref (rather than the `debugMode` state captured when the scan
   // started) to decide whether to re-render/log — this keeps a mid-scan
@@ -165,6 +158,7 @@ const App: React.FC = () => {
 
       const scanId = crypto.randomUUID()
       scanIdRef.current = scanId
+      completedScanIdRef.current = null
       if (debugModeRef.current) console.log(`[scan:${scanId.slice(0, 8)}] starting`, dirPath)
 
       // Stale events from a superseded/cancelled scan must not clobber the
@@ -200,22 +194,27 @@ const App: React.FC = () => {
           maxConcurrency,
           rawScan
         )
+        if (scanIdRef.current !== scanId) return
         setRootData(result)
+        completedScanIdRef.current = scanId
         setState('done')
         if (debugModeRef.current) console.log(`[scan:${scanId.slice(0, 8)}] done`)
       } catch (err) {
-        const message = String(err)
-        if (debugModeRef.current) console.log(`[scan:${scanId.slice(0, 8)}] ended:`, message)
+        if (scanIdRef.current !== scanId) return
+        const isCancelled = err instanceof Error && err.name === 'ScanCancelledError'
+        if (debugModeRef.current) console.log(`[scan:${scanId.slice(0, 8)}] ended:`, err)
         // A cancelled scan is an expected outcome, not a failure — don't surface an error.
-        if (!message.toLowerCase().includes('cancelled')) setError(message)
+        if (!isCancelled) setError('The scan could not be completed.')
         setState('idle')
         setRootData(null)
       } finally {
         unsubProgress()
         unsubSnapshot()
         unsubHeartbeat()
-        scanIdRef.current = null
-        setHeartbeat(null)
+        if (scanIdRef.current === scanId) {
+          scanIdRef.current = null
+          setHeartbeat(null)
+        }
       }
     },
     [excludeInput, maxConcurrency, rawScan]
@@ -249,29 +248,35 @@ const App: React.FC = () => {
   const closeContextMenu = useCallback(() => setContextMenu(null), [])
 
   const handleReveal = useCallback(() => {
-    if (contextMenu) void window.api.revealInFolder(contextMenu.node.path).catch(console.error)
+    const scanId = completedScanIdRef.current
+    if (contextMenu && scanId) {
+      void window.api.revealInFolder(scanId, contextMenu.node.path).catch(console.error)
+    }
     setContextMenu(null)
   }, [contextMenu])
 
   const handleDelete = useCallback(async () => {
     if (!contextMenu || !rootData) return
     const { node } = contextMenu
+    const scanId = completedScanIdRef.current
+    if (!scanId) return
     setContextMenu(null)
     try {
-      const result = await window.api.trashItem(node.path, node.name)
+      const result = await window.api.trashItem(scanId, node.path)
       if (result.deleted) startScan(rootData.path)
     } catch (err) {
-      setError(String(err))
+      setError('The item could not be moved to the trash.')
     }
   }, [contextMenu, rootData, startScan])
 
   const handleExport = useCallback(
     async (format: 'json' | 'csv') => {
-      if (!rootData) return
+      const scanId = completedScanIdRef.current
+      if (!rootData || !scanId) return
       try {
-        await window.api.exportReport(rootData, format)
+        await window.api.exportReport(scanId, format)
       } catch (err) {
-        setError(String(err))
+        setError('The report could not be exported.')
       }
     },
     [rootData]
